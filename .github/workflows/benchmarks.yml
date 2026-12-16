@@ -10,18 +10,12 @@ on:
 permissions:
   contents: read
 
-env:
-  # Same pinned toolchain installer as ci.yml.
-  SWIFTLY_VERSION: "1.2.0"
-  SWIFTLY_SHA256: a1b48692b00ea6902957423473c87bee7c7f3e18c015a4a09317102f6820b987
-  SWIFT_VERSION: "6.4"
-
 jobs:
   # When a change touches .github, zizmor audits the workflows and actions
   # first; every other job waits for it.
   zizmor:
     name: zizmor
-    uses: $/.github/workflows/zizmor.yml
+    uses: velocityzen/actions/.github/workflows/zizmor.yml@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
 
   compare:
     name: Compare Benchmarks
@@ -37,15 +31,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Swift ${{ env.SWIFT_VERSION }}
-        run: |
-          curl -fsSLo "$RUNNER_TEMP/swiftly.pkg" "https://download.swift.org/swiftly/darwin/swiftly-$SWIFTLY_VERSION.pkg"
-          echo "$SWIFTLY_SHA256  $RUNNER_TEMP/swiftly.pkg" | shasum -a 256 -c -
-          installer -pkg "$RUNNER_TEMP/swiftly.pkg" -target CurrentUserHomeDirectory
-          ~/.swiftly/bin/swiftly init --assume-yes --quiet-shell-followup --skip-install
-          . "$HOME/.swiftly/env.sh"
-          swiftly install --assume-yes --use "$SWIFT_VERSION"
-          echo "$HOME/.swiftly/bin" >> "$GITHUB_PATH"
+      - name: Set up Swift
+        uses: velocityzen/actions/setup-swift@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        with:
+          swift-version: "6.4"
 
       # A pull request is compared with its base branch, a push with the
       # commit it was pushed on top of. There is nothing to compare with when
