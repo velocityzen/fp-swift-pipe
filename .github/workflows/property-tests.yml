@@ -5,7 +5,7 @@ name: Property tests
 # requests run 1,000 cases with CI's derandomized profile, so they see the
 # same inputs every time; this run is where new inputs come from.
 # velocityzen/actions' swift-nightly runs them with hegel.toml's nightly
-# profile, on macOS and on Linux x86_64.
+# profile, on macOS and on Linux x86_64 and aarch64.
 on:
   schedule:
     # Daily at 06:17 UTC, off the hour, when scheduled runs pile up.
@@ -30,8 +30,18 @@ jobs:
       # Multiplies the count each property resolves to, its own or the
       # profile's. hegel.toml says why this is a scale, not a profile count.
       scale: "10"
-      # Linux x86_64 only, as before the shared workflow. On aarch64 a
-      # libdispatch crash under heavy task creation and cancellation (MM-59)
-      # fails fp-swift-service's nightly runs, which retry it with retry-on.
-      linux-arm64: false
-      timeout-minutes: 30
+      # Retried on one crash only. On Linux aarch64 a libdispatch worker
+      # dereferences DISPATCH_OBJECT_LISTLESS (0xffffffff89abcdff) under
+      # heavy task creation and cancellation: a toolchain bug, still in
+      # Swift 6.4.3, that a loop with none of this package's code hits too
+      # (MM-59). It crashes fp-swift-service's concurrent properties, and
+      # the cancellation properties here also create and cancel many tasks.
+      # A run that crashed so, with no issue recorded before the crash, runs
+      # again with fresh inputs, up to three attempts. If all three crash so,
+      # the job passes with a warning: the crash is the toolchain's, and
+      # macOS and x86_64 still ran every property. Any other failure fails at
+      # once.
+      retry-on: "0xffffffff89abcdff"
+      # Room for three attempts on aarch64. One x86_64 run takes about 5
+      # minutes; aarch64 runs about three times as long in fp-swift-service.
+      timeout-minutes: 60
