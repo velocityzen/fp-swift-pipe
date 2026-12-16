@@ -49,16 +49,29 @@ enum PipeGen {
         return .oneOf(.array(of: element), .array(of: element, count: 50...Int.max))
     }
 
+    /// More than one: a `concurrency`, or a read-ahead `bufferSize`.
+    static let parallelSize: Gen<Int> = .oneOf(.int(in: 2...6), .int(in: 2...Int.max), .just(.max))
+
+    /// Any `bufferLimit`: none usually, a few, or any count.
+    static let bufferLimit: Gen<Int> = .oneOf(
+        .just(Int.max),
+        .int(in: 0...4),
+        .int(in: 0...Int.max)
+    )
+
     /// Concurrent: more than one at once, in either order.
-    static let parallel: Gen<Concurrency> = Hegel.zip(
-        .oneOf(.int(in: 2...6), .int(in: 2...Int.max), .just(.max)),
-        .bool(),
-        .oneOf(.just(Int.max), .int(in: 0...4), .int(in: 0...Int.max))
-    ).map {
+    static let parallel: Gen<Concurrency> = Hegel.zip(parallelSize, .bool(), bufferLimit).map {
         Concurrency(concurrency: $0, ordered: $1, bufferLimit: $2)
     }
 
-    static let concurrency: Gen<Concurrency> = .oneOf(.just(.sequential), parallel)
+    /// One at a time, with any `ordered` and `bufferLimit`. With
+    /// `concurrency: 1` neither changes what the stage does, but each async
+    /// stage picks its one-at-a-time path itself.
+    static let oneAtATime: Gen<Concurrency> = Hegel.zip(.bool(), bufferLimit).map {
+        Concurrency(concurrency: 1, ordered: $0, bufferLimit: $1)
+    }
+
+    static let concurrency: Gen<Concurrency> = .oneOf(.just(.sequential), oneAtATime, parallel)
 
     /// Ordered, with `bufferLimit` below `concurrency - 1`, so it lowers how
     /// many closures run.

@@ -84,6 +84,11 @@ extension PipeProperties {
     /// The cancel lands on a drawn checkpoint, as in
     /// `cancellingTheReaderStopsThePipe`: the reader getting its last
     /// element is one, so a cancel that comes just as the pipe ends is too.
+    ///
+    /// The stage checks for a cancel before each read and when the pipe
+    /// before it ends. So a read that starts after the cancel gives the
+    /// failure. With nothing concurrent, every checkpoint comes before the
+    /// last read returns, so every cancel gives the failure.
     @Test
     func failOnCancellationEndsACancelledPipe() async throws {
         try await property(
@@ -111,14 +116,18 @@ extension PipeProperties {
                     MapError { (fail: Fail) in Outcome.pipe(fail) }
                     FailOnCancellation(Outcome.cancelled)
                 }
+                var iterator = pipe.makeAsyncIterator()
                 var got: [Result<Int, Outcome>] = []
-                for await element in pipe {
+                var readAfterCancel = false
+                while true {
+                    readAfterCancel = readAfterCancel || Task.isCancelled
+                    guard let element = await iterator.next() else { break }
                     got.append(element)
                     cancellation.checkpoint("reader got \(got.count)")
                 }
-                return got
+                return (got, readAfterCancel)
             }
-            let got = run.value
+            let (got, readAfterCancel) = run.value
             let failed = got.last == .failure(.cancelled)
             let elements = (failed ? got.dropLast() : got[...]).map { element in
                 element.mapError { outcome -> Fail in
@@ -132,6 +141,12 @@ extension PipeProperties {
             )
             if run.cancelledAt == nil {
                 #expect(!failed, "the pipe failed with no cancel")
+            }
+            if readAfterCancel {
+                #expect(failed, "a read started after the cancel, and the pipe gave no failure")
+            }
+            if run.cancelledAt != nil, !spec.stages.contains(where: \.isConcurrent) {
+                #expect(failed, "the pipe was cancelled before it ended, and gave no failure")
             }
 
             let unordered = spec.stages.contains(where: \.isUnordered)
@@ -167,29 +182,35 @@ extension PipeProperties {
     }
 
     /// When the reader stops early, because it has what it wants or because
-    /// its task is cancelled, every closure a concurrent stage started is
-    /// cancelled, and the reader does not wait for them to end.
+    /// its task is cancelled, every hang a stage started is cancelled, and
+    /// the reader does not wait for them to end.
     ///
-    /// A concurrent `AsyncMap` whose closure hangs, on the values a drawn
-    /// modulus picks, goes anywhere in the pipe. Before `Take`, `Drop` or an
-    /// `Until` stage it runs ordered, as every drawn stage there does. A hang
-    /// ends when its task is cancelled. A stubborn one, like a loop that
-    /// never checks for cancellation, ends only after the test case has
-    /// checked the reader ended, so a reader that waited for it would never
-    /// end.
+    /// A stage that hangs on the values a drawn modulus picks goes anywhere
+    /// in the pipe. The hang is in the closure of a concurrent `AsyncMap`,
+    /// or in the inner sequence of a `FlatMapAsyncSequence` that reads
+    /// ahead, where the stage's own reading task runs it. A hang ends when
+    /// its task is cancelled. A stubborn one, like a loop that never checks
+    /// for cancellation, ends only after the test case has checked the
+    /// reader ended, so a reader that waited for it would never end.
     ///
     /// The reader takes at most the elements it surely gets without waiting
     /// on a hang, then stops; a drawn cancel may stop it sooner. Meanwhile
     /// the stage reads ahead, so it may have started hangs the reader never
     /// waits for, and the cancel has to reach them through the stages after
     /// it.
+    ///
+    /// An unordered `AsyncMap` before `Take`, `Drop` or an `Until` stage
+    /// leaves no count the reader surely gets: which elements those keep
+    /// depends on which finish first. There the reader reads until a hang
+    /// starts or the pipe ends, and then cancels its read.
     @Test
     func stoppingTheReaderCancelsItsWork() async throws {
         try await property(
             examples: Self.unorderedBeforeUntil,
             reaching: [
                 Reach.leftHanging, Reach.cancelledWhileHanging, Reach.stoppedWhileHanging,
-                Reach.hungBehindStages, Reach.endedBeforeItsWork,
+                Reach.hungBehindStages, Reach.endedBeforeItsWork, Reach.hungReadingAhead,
+                Reach.hungBeforeACut,
             ]
         ) { tc in
             let setup = try HangingPipe.draw(tc)
@@ -198,7 +219,7 @@ extension PipeProperties {
             defer { stubborn.release() }
             let started: @Sendable () -> Int = { probe.started + stubborn.started }
             let run = try await tc.withRandomCancellation(
-                checkpoints: 0...(setup.wanted + setup.hangs),
+                checkpoints: 0...(setup.mostRead + setup.hangs),
                 endsWithin: stallLimit,
                 stallsAfter: stallLimit
             ) { cancellation in
@@ -216,15 +237,18 @@ extension PipeProperties {
             }
             // The reader has ended, and no stubborn hang can have.
             let leftRunning = stubborn.running
-            #expect(
-                run.cancelledAt != nil || run.value == setup.wanted,
-                "the reader got \(run.value) of the \(setup.wanted) elements it surely gets"
-            )
+            if let wanted = setup.wanted {
+                #expect(
+                    run.cancelledAt != nil || run.value == wanted,
+                    "the reader got \(run.value) of the \(wanted) elements it surely gets"
+                )
+            }
             // Each hang counts as cancelled as the cancel is made, but an
             // ordered stage, or a stage behind others, makes its cancel from
             // a detached task, which may run a little after the reader
-            // returns. A hang left running stalls here. While shrinking a
-            // stall, Hegel shortens the limit, so a failing case stays cheap.
+            // returns, as the Readme's "Cancellation" section allows. A hang
+            // left running stalls here. While shrinking a stall, Hegel
+            // shortens the limit, so a failing case stays cheap.
             tc.note("hangs started: \(started()), left running: \(leftRunning)")
             _ = try await tc.withStallDetection(after: .seconds(2)) { _ in
                 while probe.uncancelled > 0 || stubborn.uncancelled > 0 {
@@ -235,10 +259,12 @@ extension PipeProperties {
             if setup.hangs > 0 { try tc.event("a value upstream hangs") }
             if started() > 0 {
                 try tc.event(Reach.leftHanging)
-                try tc.event(
-                    run.cancelledAt == nil ? Reach.stoppedWhileHanging : Reach.cancelledWhileHanging
-                )
+                // The reader that reads until a hang starts always cancels.
+                let stopped = run.cancelledAt == nil && setup.wanted != nil
+                try tc.event(stopped ? Reach.stoppedWhileHanging : Reach.cancelledWhileHanging)
                 if setup.position < setup.spec.stages.count { try tc.event(Reach.hungBehindStages) }
+                if case .readAhead = setup.stage { try tc.event(Reach.hungReadingAhead) }
+                if setup.wanted == nil { try tc.event(Reach.hungBeforeACut) }
             }
             if leftRunning > 0 { try tc.event(Reach.endedBeforeItsWork) }
         }
@@ -248,9 +274,9 @@ extension PipeProperties {
     /// an unordered hanging stage before it. The failure runs no closure, so
     /// it can come out before the 1, and `UntilFailure` then ends the pipe
     /// after one element, where the model, in source order, counts two. The
-    /// reader got 1 of the 2 it surely gets. The stages were right and the
-    /// count was wrong: `HangingPipe.draw` now runs the hanging stage ordered
-    /// there.
+    /// reader got 1 of the 2 it surely got by that count. The stages were
+    /// right and the count was wrong: there no count is sure, so the reader
+    /// now reads until a hang starts or the pipe ends.
     static let unorderedBeforeUntil: [Example] = [
         [
             "policy": PipePolicy(failureRate: 0.5, ops: [7, 1, 11], asyncRate: 0.0, tight: true),
@@ -259,181 +285,12 @@ extension PipeProperties {
                 stages: [Stage(op: .untilFailure, async: nil, salt: 0)]
             ),
             "hanging stage": (2, Concurrency(concurrency: .max, ordered: false, bufferLimit: .max)),
+            "read ahead": Int?.none,
             "position": 0,
-            "wanted": 2,
-            "lingers": false,
             "stubborn": false,
             "cancelAfter": Int?.none,
         ]
     ]
-}
-
-/// A pipe with a concurrent stage whose closure hangs on some values, and
-/// how far a reader reads it: what `stoppingTheReaderCancelsItsWork` draws.
-struct HangingPipe: Sendable {
-    let spec: PipeSpec
-    /// The closure hangs on the values this divides.
-    let modulus: Int
-    let stage: Concurrency
-    /// The hanging stage goes before this stage of `spec`.
-    let position: Int
-    /// The elements the reader takes, at most the ones it surely gets.
-    let wanted: Int
-    /// After taking them, the reader waits a little for a hang to start.
-    let lingers: Bool
-    /// The hangs ignore their cancel.
-    let stubborn: Bool
-    /// The values upstream of the stage that hang.
-    let hangs: Int
-
-    static func draw(_ tc: TestCase) throws -> HangingPipe {
-        let policy = try tc.draw(PipeGen.policy, named: "policy")
-        let spec = try tc.draw(PipeGen.spec(policy), named: "pipe")
-        // 1 hangs on every value, 2 on half; any modulus sometimes.
-        let (m, drawn) = try tc.draw(
-            Hegel.zip(.oneOf(.int(in: 1...3), PipeGen.modulus), PipeGen.parallel),
-            named: "hanging stage"
-        )
-        let position = try tc.draw(.int(in: 0...spec.stages.count), named: "position")
-        // The rule `PipeGen.orderedBeforeCounts` keeps for the drawn stages:
-        // nothing unordered before `Take`, `Drop` or an `Until` stage. Which
-        // elements those keep would depend on which finish first, and so
-        // would how many the stages after them give. An `UntilFailure` would
-        // end at whichever failure came out first.
-        var stage = drawn
-        if stage.isUnordered, spec.stages[position...].contains(where: \.op.dependsOnOrder) {
-            stage.ordered = true
-            tc.note("the hanging stage runs ordered: a later stage keeps elements by their order")
-        }
-        let before = Array(spec.stages[..<position])
-        let upstream = drained(spec.input, before)
-        let passing = readyElements(
-            upstream,
-            through: stage,
-            hangs: { F.matches(m, $0) },
-            inOrder: !before.contains(where: \.isUnordered)
-        )
-        // How many elements the stages after it give, from those, does not
-        // depend on their order.
-        let ready = drained(passing, Array(spec.stages[position...])).count
-        let wanted = try tc.draw(.int(in: 0...ready), named: "wanted")
-        // A reader that stops at once often leaves before the stage reads
-        // ahead to a hanging value. One that lingers gives it time.
-        let lingers = try tc.draw(.bool(), named: "lingers")
-        let stubborn = try tc.draw(.bool(), named: "stubborn")
-        let hangs = upstream.count { element in
-            if case .success(let v) = element { F.matches(m, v) } else { false }
-        }
-        return HangingPipe(
-            spec: spec,
-            modulus: m,
-            stage: stage,
-            position: position,
-            wanted: wanted,
-            lingers: lingers,
-            stubborn: stubborn,
-            hangs: hangs
-        )
-    }
-
-    /// Builds the pipe, with `hang` as the work of a closure that hangs, and
-    /// reads `wanted` elements. Lingering, it then waits a little for
-    /// `started`, the hangs that started, to be more than 0. Returns how
-    /// many elements it got.
-    func read(
-        cancellation: Cancellation,
-        started: @escaping @Sendable () -> Int,
-        hang: @escaping @Sendable () async -> Void
-    ) async -> Int {
-        let m = modulus
-        let pipe = spec.pipe(
-            hangingAt: position,
-            stage,
-            on: { F.matches(m, $0) },
-            log: Log(onProgress: { cancellation.beat() }),
-            hang: { v in
-                cancellation.checkpoint("hang \(v)")
-                await hang()
-            }
-        )
-        var iterator = pipe.makeAsyncIterator()
-        var got = 0
-        while got < wanted, await iterator.next() != nil {
-            got += 1
-            cancellation.checkpoint("reader got \(got)")
-        }
-        if lingers, hangs > 0 {
-            await until(within: .milliseconds(50)) { started() > 0 }
-        }
-        return got
-    }
-}
-
-/// The elements a reader surely gets through a concurrent stage whose
-/// closure hangs on the values `hangs` picks, from `elements` in the model's
-/// order, though not always in that order. When `inOrder` is false, timing
-/// upstream decides the order, so it counts on the worst one.
-///
-/// Ordered, a hang holds back every element after it. Unordered, each hang
-/// holds one of the stage's `concurrency` slots, and once every slot is held
-/// the stage reads no more.
-func readyElements(
-    _ elements: [Element],
-    through stage: Concurrency,
-    hangs: (Int) -> Bool,
-    inOrder: Bool
-) -> [Element] {
-    let hanging = elements.map { element in
-        if case .success(let v) = element { hangs(v) } else { false }
-    }
-    let blocking = stage.ordered ? 1 : stage.concurrency
-    guard inOrder else {
-        let hung = hanging.count(where: \.self)
-        return hung < blocking ? zip(elements, hanging).filter { !$1 }.map(\.0) : []
-    }
-    var ready: [Element] = []
-    var hung = 0
-    for (element, hangs) in zip(elements, hanging) {
-        if hangs {
-            hung += 1
-            if hung == blocking { break }
-        } else {
-            ready.append(element)
-        }
-    }
-    return ready
-}
-
-extension PipeSpec {
-    /// This pipe with one more stage before stage `position`: a concurrent
-    /// `AsyncMap` that passes each value on, after `hang` for the values
-    /// `hangs` picks.
-    func pipe(
-        hangingAt position: Int,
-        _ stage: Concurrency,
-        on hangs: @escaping @Sendable (Int) -> Bool,
-        log: Log,
-        hang: @escaping @Sendable (Int) async -> Void
-    ) -> Pipe<Int, Fail> {
-        var pipe = PipeSpec(
-            input: input,
-            stages: Array(stages[..<position]),
-            source: source,
-            sourceYields: sourceYields
-        ).pipe(log: log)
-        pipe = AsyncMap(
-            concurrency: stage.concurrency,
-            ordered: stage.ordered,
-            bufferLimit: stage.bufferLimit
-        ) { (v: Int) in
-            if hangs(v) { await hang(v) }
-            return v
-        }.attach(pipe)
-        for (offset, later) in stages[position...].enumerated() {
-            pipe = later.attach(pipe, index: position + 1 + offset, log: log)
-        }
-        return pipe
-    }
 }
 
 /// Work that ignores cancellation, like a long loop that never checks

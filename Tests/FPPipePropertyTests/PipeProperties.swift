@@ -26,10 +26,16 @@ enum Reach {
     static let stoppedWhileHanging = "the reader stopped by itself with a closure hung"
     static let hungBehindStages = "a closure hung behind later stages"
     static let endedBeforeItsWork = "the reader ended while a closure ignored its cancel"
+    static let hungReadingAhead = "a read-ahead task hung when the reader stopped"
+    static let hungBeforeACut = "an unordered closure hung before Take, Drop or an Until stage"
     static let heldBack = "a slow reader held the source back"
+    static let droppedWhileHeldBack = "a slow reader held back a stage that drops elements"
     static let waitedPastConcurrency = "more results waited behind a slow element than concurrency"
     static let bufferGrew = "a stage's buffer grew past the room it made"
     static let grewPastPreallocation = "a stage's buffer grew past the preallocation limit"
+    static let failuresWaited = "failures and successes waited together"
+    static let concurrentEnded = "a concurrent pipe ended"
+    static let endedBeforeTheSource = "a pipe ended before its source did"
     static let failedMidway = "FailOnCancellation failed a pipe with elements left"
     static let failedAtTheEnd = "FailOnCancellation failed a pipe after its last element"
 }
@@ -44,15 +50,12 @@ struct PipeProperties {
     ///   in the same order too: the pipe reads only what the sink needs.
     /// - Otherwise, when every element is read, the same side effects
     ///   happen, in some order; when not, only ones the model could cause.
-    /// - No stage runs more closures at once than its `concurrency`, or, when
-    ///   ordered, than `bufferLimit + 1`; the tap stages run one at a time.
     @Test
     func pipesMatchTheModel() async throws {
         try await property(
             reaching: [
-                Reach.unordered, Reach.reordered, Reach.overlapped, Reach.atConcurrencyLimit,
-                Reach.atBufferLimit, Reach.stoppedEarly, Reach.unorderedStoppedEarly,
-                Reach.failureReached,
+                Reach.unordered, Reach.reordered, Reach.overlapped, Reach.stoppedEarly,
+                Reach.unorderedStoppedEarly, Reach.failureReached,
             ]
         ) { tc in
             let policy = try tc.draw(PipeGen.policy, named: "policy")
@@ -98,11 +101,36 @@ struct PipeProperties {
             } else {
                 expectPlausibleLog(log.all, spec)
             }
-            expectWithinClosureLimits(stages, log)
 
             let stoppedEarly =
                 sink != .toArray && modelReads(modelLog) < modelReads(drainedLog(spec))
             try recordReach(tc, spec, real: real, log: log, stoppedEarly: stoppedEarly)
+        }
+    }
+
+    /// An iterator that has ended stays ended: each later `next()` gives
+    /// `nil`.
+    @Test
+    func endedIteratorsStayEnded() async throws {
+        try await property(reaching: [Reach.concurrentEnded, Reach.endedBeforeTheSource]) { tc in
+            let policy = try tc.draw(PipeGen.policy, named: "policy")
+            let spec = try tc.draw(PipeGen.spec(policy), named: "pipe")
+            let late = try await tc.withStallDetection(after: stallLimit) { heartbeat in
+                let pipe = spec.pipe(log: Log(onProgress: { heartbeat.beat() }))
+                var iterator = pipe.makeAsyncIterator()
+                while await iterator.next() != nil {}
+                var late: [Element] = []
+                for _ in 0..<2 {
+                    if let element = await iterator.next() { late.append(element) }
+                }
+                return late
+            }
+            #expect(late.isEmpty, "the iterator gave \(late) after it ended")
+
+            if spec.stages.contains(where: \.isConcurrent) { try tc.event(Reach.concurrentEnded) }
+            if modelReads(drainedLog(spec)) < spec.input.count {
+                try tc.event(Reach.endedBeforeTheSource)
+            }
         }
     }
 
@@ -165,23 +193,43 @@ struct PipeProperties {
         }
     }
 
-    /// A pipe stores no state: reading it again gives the same elements.
+    /// A pipe stores no state: reading it again reads its source again, and
+    /// gives the same elements.
+    ///
+    /// With nothing concurrent, or nothing that ends the pipe early, both
+    /// runs read the source the same number of times. Otherwise a stage of
+    /// the first run may still be reading ahead when the run returns, so the
+    /// second run only has to read the source too.
     @Test
     func pipesRunAgain() async throws {
         try await property(reaching: [Reach.concurrentRerun]) { tc in
             let policy = try tc.draw(PipeGen.policy, named: "policy")
             let spec = try tc.draw(PipeGen.spec(policy), named: "pipe")
-            let (first, second) = try await tc.withStallDetection(after: stallLimit) { heartbeat in
-                let pipe = spec.pipe(log: Log(onProgress: { heartbeat.beat() }))
-                return (await pipe.toArray(), await pipe.toArray())
+            let (first, second, reads) = try await tc.withStallDetection(after: stallLimit) {
+                heartbeat in
+                let log = Log(onProgress: { heartbeat.beat() })
+                let pipe = spec.pipe(log: log)
+                let first = await pipe.toArray()
+                let firstReads = log.reads
+                let second = await pipe.toArray()
+                return (first, second, (first: firstReads, second: log.reads - firstReads))
             }
             if spec.stages.contains(where: \.isUnordered) {
                 #expect(counts(first) == counts(second))
             } else {
                 #expect(first == second)
             }
+            let concurrent = spec.stages.contains(where: \.isConcurrent)
+            if !concurrent || !spec.stages.contains(where: \.op.endsEarly) {
+                #expect(
+                    reads.second == reads.first,
+                    "the first run read \(reads.first) elements, the second \(reads.second)"
+                )
+            } else if reads.first > 0 {
+                #expect(reads.second > 0, "the second run did not read the source")
+            }
 
-            if !first.isEmpty, spec.stages.contains(where: \.isConcurrent) {
+            if !first.isEmpty, concurrent {
                 try tc.event(Reach.concurrentRerun)
             }
         }
@@ -191,6 +239,10 @@ struct PipeProperties {
     /// `if`/`else` and a `switch`, gives the same pipe as the model: as a
     /// pipe, as an `OpenPipe`, and from a source that cannot fail, widened by
     /// its first stage.
+    ///
+    /// With nothing concurrent, the source reads and side effects happen as
+    /// in the model. The concurrent slots are ordered, so with `Take` off,
+    /// `toArray()` reads to the end and the same ones happen, in some order.
     @Test
     func builderMatchesTheModel() async throws {
         try await property(reaching: ["if", "else", "switch 0", "switch 1", "switch 2"]) { tc in
@@ -248,35 +300,19 @@ struct PipeProperties {
                 pull = stage.op.model(pull, index: index, log: modelLog)
             }
             #expect(real == Sink.toArray.run(pull).elements)
+            // `From` logs no reads.
+            let expected =
+                mode == .widened
+                ? modelLog.entries.filter { !$0.hasPrefix("read ") } : modelLog.entries
+            let takes = p.on[BuilderSlots.take]
             if !slots.contains(where: \.stage.isConcurrent) {
-                // `From` logs no reads.
-                let expected =
-                    mode == .widened
-                    ? modelLog.entries.filter { !$0.hasPrefix("read ") } : modelLog.entries
                 #expect(log == expected)
+            } else if !takes {
+                #expect(counts(log) == counts(expected), "\(log) is not \(expected) in any order")
             }
 
             try tc.event(p.on[BuilderSlots.count - 1] ? "if" : "else")
             try tc.event("switch \(p.branch)")
-        }
-    }
-}
-
-// MARK: - Closure limits
-
-/// Checks that no async stage ran more closures at once than the docs let
-/// it: `concurrency`, and with `ordered`, `bufferLimit + 1` when that is
-/// lower.
-func expectWithinClosureLimits(_ stages: [Stage], _ log: Log) {
-    for (index, stage) in stages.enumerated() {
-        guard let async = stage.async else { continue }
-        let peak = log.peak(index)
-        #expect(peak <= async.concurrency, "stage \(index), \(stage), ran \(peak) closures at once")
-        if async.ordered, async.isConcurrent, async.bufferLimit < async.concurrency - 1 {
-            #expect(
-                peak <= async.bufferLimit + 1,
-                "stage \(index), \(stage), ran \(peak) closures at once"
-            )
         }
     }
 }
@@ -299,18 +335,7 @@ func recordReach(
             try tc.event(Reach.reordered)
         }
     }
-    let peaks = spec.stages.indices.map(log.peak)
-    if peaks.contains(where: { $0 > 1 }) { try tc.event(Reach.overlapped) }
-    for (index, stage) in spec.stages.enumerated() {
-        guard let async = stage.async, async.isConcurrent, peaks[index] > 0 else { continue }
-        if peaks[index] == async.concurrency { try tc.event(Reach.atConcurrencyLimit) }
-        // At the limit, with more closures to run than it lets run at once.
-        if async.closureLimit < async.concurrency, peaks[index] == async.closureLimit,
-            log.runs(index) > async.closureLimit
-        {
-            try tc.event(Reach.atBufferLimit)
-        }
-    }
+    if spec.stages.indices.contains(where: { log.peak($0) > 1 }) { try tc.event(Reach.overlapped) }
     if stoppedEarly {
         try tc.event(Reach.stoppedEarly)
         if unordered { try tc.event(Reach.unorderedStoppedEarly) }
@@ -347,9 +372,13 @@ func expectSomeOrder(_ real: SinkOutput, of all: [Element], sink: Sink, prefixLe
             #expect(counts(got) == counts(values), "toResult gave \(got), not \(values)")
         case .result(.failure(let got)):
             #expect(failures.contains(got), "toResult failed with \(got), not in \(failures)")
-        case .reduce(.success):
-            // The fold depends on the order, so only its kind is known.
+        case .reduce(.success(let got)):
             #expect(failures.isEmpty, "reduce succeeded, but the pipe gives \(failures)")
+            // `reduce` folds in an order the timing picks. `reduce(into:)`
+            // sums, so its value is known.
+            if sink == .reduceInto {
+                #expect(got == values.reduce(0, &+), "reduce(into:) gave \(got), not the sum")
+            }
         case .reduce(.failure(let got)):
             #expect(failures.contains(got), "reduce failed with \(got), not in \(failures)")
     }

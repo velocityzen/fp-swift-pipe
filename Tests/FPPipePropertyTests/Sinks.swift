@@ -9,7 +9,12 @@ import Testing
 /// its operators, or by hand.
 enum Sink: Sendable, Hashable, CaseIterable {
     case toArray, toResult, separate, first, firstSuccess, firstError, firstSuccessOrLastError
-    case last, lastSuccess, lastError, reduce, reduceInto, prefix
+    case last, lastSuccess, lastError, prefix
+    /// `reduce(_:_:)` with a fold that depends on the order.
+    case reduce
+    /// `reduce(into:_:)` with a sum, which does not, so an unordered pipe
+    /// has one right answer too.
+    case reduceInto
     /// `for try await` over `get()`.
     case get
     /// `toArray()` after `untilFailure()` or `untilSuccess()`.
@@ -71,7 +76,7 @@ extension Sink {
             case .get, .untilFailure, .untilSuccess: return await runOperator(pipe)
             case .toResult: return .result(await pipe.toResult())
             case .reduce: return .reduce(await pipe.reduce(0) { $0 &* 31 &+ $1 })
-            case .reduceInto: return .reduce(await pipe.reduce(into: 0) { $0 = $0 &* 31 &+ $1 })
+            case .reduceInto: return .reduce(await pipe.reduce(into: 0) { $0 &+= $1 })
             case .prefix:
                 var elements: [Element] = []
                 for await element in pipe {
@@ -120,8 +125,8 @@ extension Sink {
         }
     }
 
-    /// Reads by hand, and checks that the iterator keeps returning `nil`
-    /// after the end.
+    /// Reads by hand. `endedIteratorsStayEnded` checks the iterator after
+    /// the end.
     private static func readAll(_ pipe: Pipe<Int, Fail>, _ consumer: Consumer) async -> [Element] {
         if consumer == .onActor { return await Drain().toArray(pipe) }
         var iterator = pipe.makeAsyncIterator()
@@ -131,10 +136,6 @@ extension Sink {
             if consumer == .slow {
                 for _ in 0..<3 { await Task.yield() }
             }
-        }
-        for _ in 0..<2 {
-            let late = await iterator.next()
-            #expect(late == nil, "the iterator gave \(late!) after it ended")
         }
         return elements
     }
@@ -151,8 +152,8 @@ extension Sink {
             case .toResult, .get: return .result(Self.values(pull))
             case .untilFailure, .untilSuccess:
                 return .array(Self.until(pull, stopsOnSuccess: self == .untilSuccess))
-            case .reduce, .reduceInto:
-                return .reduce(Self.values(pull).map { $0.reduce(0) { $0 &* 31 &+ $1 } })
+            case .reduce: return .reduce(Self.values(pull).map { $0.reduce(0) { $0 &* 31 &+ $1 } })
+            case .reduceInto: return .reduce(Self.values(pull).map { $0.reduce(0, &+) })
             case .first: return .first(pull())
             case .firstSuccess: return .firstSuccess(Self.pull(pull, until: \.success))
             case .firstError: return .firstError(Self.pull(pull, until: \.failure))
@@ -245,12 +246,18 @@ func drained(_ input: [Element], _ stages: [Stage], log: ModelLog = ModelLog()) 
 /// with every stage that can end it early, like `Take`, letting everything
 /// through.
 func everyEffect(_ input: [Element], _ stages: [Stage]) -> [String] {
-    let open = stages.map { stage in
+    let log = ModelLog()
+    _ = drained(input, opened(stages), log: log)
+    return log.entries
+}
+
+/// The stages, with every stage that can end the pipe early, like `Take`,
+/// letting everything through. Read to the end, they give at least as many
+/// elements as the stages give in any order.
+func opened(_ stages: [Stage]) -> [Stage] {
+    stages.map { stage in
         stage.op.endsEarly ? Stage(op: .take(.max), async: nil, salt: 0) : stage
     }
-    let log = ModelLog()
-    _ = drained(input, open, log: log)
-    return log.entries
 }
 
 /// Checks what any pipe must do, however it is timed: it reads its source

@@ -13,18 +13,20 @@ extension PipeProperties {
     /// reader has taken `k` elements, the source has given at most
     /// `k + concurrency`, or `k + concurrency + bufferLimit` when ordered.
     ///
-    /// The stage gives one element for each it reads, so no element frees
-    /// its slot by being dropped.
+    /// An element that the stage drops frees its slot and never reaches the
+    /// reader, so dropped elements do not count. The check counts an element
+    /// as dropped as soon as the source gives it, not when its closure ends.
+    /// That only loosens the bound.
     @Test
     func slowReadersHoldBackTheSource() async throws {
-        try await property(reaching: [Reach.heldBack]) { tc in
+        try await property(reaching: [Reach.heldBack, Reach.droppedWhileHeldBack]) { tc in
             let failureRate = try tc.draw(PipeGen.failureRate, named: "failureRate")
             let input = try tc.draw(PipeGen.input(failureRate: failureRate), named: "input")
             // Ordered with no `bufferLimit`, nothing limits how far the source
             // runs ahead, so those stages are left out.
             let stage = try tc.draw(
                 Hegel.zip(
-                    PipeGen.op.filter { $0.hasConcurrency && !$0.drops },
+                    PipeGen.op.filter(\.hasConcurrency),
                     Gen.oneOf(PipeGen.parallel, PipeGen.tight).filter { sourceSlack($0) != nil },
                     .int()
                 ).map { Stage(op: $0, async: $1, salt: $2) },
@@ -35,6 +37,8 @@ extension PipeProperties {
             // the stage can run ahead.
             let pause = try tc.draw(.oneOf(.int(in: 0...3), .int(in: 0...30)), named: "pause")
             let slack = sourceSlack(stage.async!)!
+            // Which input elements the stage drops.
+            let drops = input.map { drained([$0], [stage]).isEmpty }
 
             let (taken, ahead) = try await tc.withStallDetection(after: stallLimit) { heartbeat in
                 let log = Log(onProgress: { heartbeat.beat() })
@@ -48,14 +52,18 @@ extension PipeProperties {
                 for await _ in pipe {
                     taken += 1
                     for _ in 0..<pause { await Task.yield() }
-                    ahead = max(ahead, log.reads - taken)
+                    let reads = log.reads
+                    ahead = max(ahead, reads - taken - drops.prefix(reads).count(where: \.self))
                 }
                 return (taken, ahead)
             }
-            #expect(taken == input.count)
+            #expect(taken == drops.count(where: { !$0 }))
             #expect(ahead <= slack, "the source ran \(ahead) elements ahead of the reader")
 
-            if ahead == slack, slack < input.count { try tc.event(Reach.heldBack) }
+            if ahead == slack, slack < input.count {
+                try tc.event(Reach.heldBack)
+                if drops.contains(true) { try tc.event(Reach.droppedWhileHeldBack) }
+            }
         }
     }
 }

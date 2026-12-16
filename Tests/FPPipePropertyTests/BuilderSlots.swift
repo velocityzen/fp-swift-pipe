@@ -23,6 +23,8 @@ enum BuilderMode: Sendable, Hashable, CaseIterable {
 enum BuilderSlots {
     /// The optional stages; the `if`/`else` and `switch` come after them.
     static let count = 25
+    /// The slot of `Take`, the one stage that can end the pipe early.
+    static let take = 15
 
     static func stages(_ p: BuilderParameters) -> [(index: Int, stage: Stage)] {
         let async = Concurrency(concurrency: p.c, ordered: true, bufferLimit: p.b)
@@ -53,6 +55,7 @@ enum BuilderSlots {
             Stage(op: .filter(p.m), async: async, salt: 1),
         ]
         precondition(optional.count + 1 == count)
+        precondition(optional[take].op == .take(p.n))
         var stages = optional.indices.filter { p.on[$0] }.map { ($0, optional[$0]) }
         let either = optional.count
         stages.append(

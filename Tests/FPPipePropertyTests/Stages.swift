@@ -90,10 +90,14 @@ struct Concurrency: Sendable, Hashable, CustomStringConvertible {
         return min(concurrency, bufferLimit == .max ? .max : bufferLimit + 1)
     }
 
+    /// The arguments as a call passes them: `ordered` and `bufferLimit` only
+    /// when they matter or differ from the defaults.
     var description: String {
-        guard isConcurrent else { return "" }
-        let limit = bufferLimit == .max ? "" : ", bufferLimit: \(bufferLimit)"
-        return "concurrency: \(concurrency), ordered: \(ordered)\(limit)"
+        var arguments: [String] = []
+        if concurrency != 1 { arguments.append("concurrency: \(concurrency)") }
+        if isConcurrent || ordered { arguments.append("ordered: \(ordered)") }
+        if bufferLimit != .max { arguments.append("bufferLimit: \(bufferLimit)") }
+        return arguments.joined(separator: ", ")
     }
 }
 

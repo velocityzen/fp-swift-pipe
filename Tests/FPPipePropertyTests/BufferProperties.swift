@@ -19,10 +19,17 @@ extension PipeProperties {
     /// A stage keeps waiting results in a buffer that makes room for some
     /// at first and grows when more wait. The menus aim at that room: a few
     /// times `concurrency`, and the preallocation limit of 1,024.
+    ///
+    /// Failures run no closure: they pass straight through and wait like
+    /// any other result. Ordered, element 0 is the slow one, so it is always
+    /// a success.
     @Test
     func resultsWaitHoweverManyThereAre() async throws {
         try await property(
-            reaching: [Reach.waitedPastConcurrency, Reach.bufferGrew, Reach.grewPastPreallocation]
+            reaching: [
+                Reach.waitedPastConcurrency, Reach.bufferGrew, Reach.grewPastPreallocation,
+                Reach.failuresWaited,
+            ]
         ) { tc in
             let stage = try tc.draw(
                 Hegel.zip(
@@ -42,16 +49,17 @@ extension PipeProperties {
                 ).map { Concurrency(concurrency: $0, ordered: $1, bufferLimit: $2) },
                 named: "stage"
             )
-            let count = try tc.draw(
-                .oneOf(.int(in: 0...40), .int(in: 1_020...1_030)),
-                named: "count"
-            )
-            let input = (0..<count).map { Element.success($0) }
+            let input = try drawWaitingInput(tc, ordered: stage.ordered)
+            let count = input.count
             // Ordered, the results behind element 0, up to `bufferLimit`.
             // Unordered, the results for the reader, up to `concurrency`.
-            let waiting =
+            let slots =
                 stage.ordered
                 ? max(0, min(count - 1, stage.bufferLimit)) : min(count, stage.concurrency)
+            // Of those, the ones that run the closure.
+            let waiting = input.dropFirst(stage.ordered ? 1 : 0).prefix(slots).count {
+                $0.success != nil
+            }
 
             // If fewer results can wait, element 0 or the reader waits for
             // ever, and the heartbeat stops.
@@ -86,11 +94,12 @@ extension PipeProperties {
                 #expect(counts(got) == counts(input))
             }
 
-            if stage.ordered, waiting >= stage.concurrency {
+            if stage.ordered, slots >= stage.concurrency {
                 try tc.event(Reach.waitedPastConcurrency)
             }
+            if waiting < slots, waiting > 0 { try tc.event(Reach.failuresWaited) }
             // Ordered, the buffer holds element 0's place too.
-            let held = stage.ordered ? waiting + 1 : waiting
+            let held = stage.ordered ? slots + 1 : slots
             let room = firstRoom(stage)
             if held > room {
                 try tc.event(Reach.bufferGrew)
@@ -100,8 +109,26 @@ extension PipeProperties {
     }
 }
 
+/// The input of `resultsWaitHoweverManyThereAre`: a few elements, or a
+/// count near the preallocation limit. Element `i` is `i`, or fails with
+/// code `i`. Which elements fail is a short drawn pattern, repeated, so a run
+/// of over 1,000 elements does not draw one choice for each. Ordered,
+/// element 0 is the slow one, so it is always a success.
+func drawWaitingInput(_ tc: TestCase, ordered: Bool) throws -> [Element] {
+    let count = try tc.draw(.oneOf(.int(in: 0...40), .int(in: 1_020...1_030)), named: "count")
+    let failureRate = try tc.draw(PipeGen.failureRate, named: "failureRate")
+    let failing = try tc.draw(
+        .array(of: .bool(probability: failureRate), count: 1...16),
+        named: "failing"
+    )
+    return (0..<count).map { i in
+        failing[i % failing.count] && !(ordered && i == 0)
+            ? Element.failure(Fail(code: i)) : .success(i)
+    }
+}
+
 /// How many results a concurrent stage's buffer has room for before it
-/// grows, as fp-swift 4.4.1 makes it (`SourceOrder` and `CompletionOrder` in
+/// grows, as fp-swift 4.9.0 makes it (`SourceOrder` and `CompletionOrder` in
 /// ConcurrentMap.swift). It makes room for the results the stage may hold,
 /// at most 1,024 of them, rounded up to a power of 2. Ordered with no
 /// `bufferLimit`, it guesses twice `concurrency` early results.
