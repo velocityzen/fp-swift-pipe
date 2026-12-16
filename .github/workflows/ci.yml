@@ -143,15 +143,21 @@ jobs:
         run: grep -E "✘|recorded an issue" "$RUNNER_TEMP/xcodebuild.log" | cut -c1-400 || true
 
   linux:
-    name: Test Linux (Swift ${{ matrix.swift }})
+    name: Test Linux ${{ matrix.arch }} (Swift ${{ matrix.swift }})
     needs: zizmor
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         # 6.3 is the package's swift-tools-version, the oldest compiler it
         # claims to support; 6.4 is the compiler the other jobs use.
         swift: ["6.3", "6.4"]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     container:
       image: swift:${{ matrix.swift }}
     steps:
@@ -169,5 +175,12 @@ jobs:
       - name: Build
         run: swift build -v
 
+      # On aarch64, retried on one crash only: the libdispatch crash under
+      # heavy task creation and cancellation (MM-59) that property-tests.yml
+      # describes. A run that crashed so, with no issue recorded, runs again,
+      # up to three attempts. Any other failure, and any on x86_64, fails at
+      # once.
       - name: Test
         uses: velocityzen/actions/swift-test@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        with:
+          retry-on: ${{ matrix.arch == 'aarch64' && '0xffffffff89abcdff' || '' }}
