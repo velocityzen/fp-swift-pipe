@@ -42,6 +42,6 @@ jobs:
       # macOS and x86_64 still ran every property. Any other failure fails at
       # once.
       retry-on: "0xffffffff89abcdff"
-      # Room for three attempts on aarch64. One x86_64 run takes about 5
-      # minutes; aarch64 runs about three times as long in fp-swift-service.
-      timeout-minutes: 60
+      # Room for three attempts on aarch64. One run of the suite takes about
+      # 5.5 minutes there, 6.5 on macOS and 7.5 on x86_64.
+      timeout-minutes: 30

@@ -197,9 +197,11 @@ struct PipeProperties {
     /// gives the same elements.
     ///
     /// With nothing concurrent, or nothing that ends the pipe early, both
-    /// runs read the source the same number of times. Otherwise a stage of
-    /// the first run may still be reading ahead when the run returns, so the
-    /// second run only has to read the source too.
+    /// runs read the source the same number of times. Otherwise the reads
+    /// depend on timing: a concurrent stage reads ahead until a later stage
+    /// ends the pipe, and before `Take(0)` it may read nothing or something.
+    /// But no stage makes an element without one to read, so a second run
+    /// that gives an element read the source.
     @Test
     func pipesRunAgain() async throws {
         try await property(reaching: [Reach.concurrentRerun]) { tc in
@@ -225,8 +227,8 @@ struct PipeProperties {
                     reads.second == reads.first,
                     "the first run read \(reads.first) elements, the second \(reads.second)"
                 )
-            } else if reads.first > 0 {
-                #expect(reads.second > 0, "the second run did not read the source")
+            } else if !second.isEmpty {
+                #expect(reads.second > 0, "the second run gave elements without reading the source")
             }
 
             if !first.isEmpty, concurrent {
