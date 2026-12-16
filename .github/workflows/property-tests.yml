@@ -23,7 +23,7 @@ concurrency:
 jobs:
   nightly:
     name: Property tests
-    uses: velocityzen/actions/.github/workflows/swift-nightly.yml@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+    uses: velocityzen/actions/.github/workflows/swift-nightly.yml@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
     with:
       swift-version: "6.4"
       arguments: --filter FPPipePropertyTests

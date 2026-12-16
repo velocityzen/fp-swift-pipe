@@ -22,7 +22,7 @@ jobs:
   # first; every other job waits for it.
   zizmor:
     name: zizmor
-    uses: velocityzen/actions/.github/workflows/zizmor.yml@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+    uses: velocityzen/actions/.github/workflows/zizmor.yml@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
 
   lint:
     name: Lint
@@ -40,7 +40,7 @@ jobs:
 
       # swift-format comes with the toolchain, so it is pinned with it.
       - name: Set up Swift
-        uses: velocityzen/actions/setup-swift@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        uses: velocityzen/actions/setup-swift@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
         with:
           swift-version: "6.4"
 
@@ -82,7 +82,7 @@ jobs:
       # The runner's default Xcode ships an older Swift; install the exact
       # toolchain with swiftly so macOS and Linux build with the same compiler.
       - name: Set up Swift
-        uses: velocityzen/actions/setup-swift@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        uses: velocityzen/actions/setup-swift@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
         with:
           swift-version: "6.4"
 
@@ -93,7 +93,7 @@ jobs:
         run: swift build -v
 
       - name: Test
-        uses: velocityzen/actions/swift-test@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        uses: velocityzen/actions/swift-test@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
 
   simulators:
     name: Test ${{ matrix.platform }} Simulator
@@ -127,20 +127,13 @@ jobs:
           xcodebuild -version
           swift --version
 
+      # On the first simulator of its kind that Xcode can test on and that
+      # boots, newest OS first.
       - name: Test (${{ matrix.platform }} Simulator)
-        run: |
-          set -o pipefail
-          LINE=$(xcrun simctl list devices available | grep -m1 "${{ matrix.device-filter }}")
-          UDID=$(echo "$LINE" | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}')
-          echo "Using simulator: $LINE"
-          xcodebuild test -scheme fp-swift-pipe -destination "id=$UDID,arch=arm64" \
-            | tee "$RUNNER_TEMP/xcodebuild.log" | tail -60
-
-      # The tail above can cut off the first issues of a failing run, which
-      # name the cause (a time limit, say); list every one of them.
-      - name: Show test issues
-        if: failure()
-        run: grep -E "✘|recorded an issue" "$RUNNER_TEMP/xcodebuild.log" | cut -c1-400 || true
+        uses: velocityzen/actions/xcode-test@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
+        with:
+          device: ${{ matrix.device-filter }}
+          scheme: fp-swift-pipe
 
   linux:
     name: Test Linux ${{ matrix.arch }} (Swift ${{ matrix.swift }})
@@ -181,7 +174,7 @@ jobs:
       # up to three attempts. Any other failure, and any on x86_64, fails at
       # once.
       - name: Test
-        uses: velocityzen/actions/swift-test@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        uses: velocityzen/actions/swift-test@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
         with:
           retry-on: ${{ matrix.arch == 'aarch64' && '0xffffffff89abcdff' || '' }}
 
@@ -222,7 +215,7 @@ jobs:
       # It installs curl first: the swift image removes it once its
       # toolchain is in.
       - name: Install the Static Linux SDK
-        uses: velocityzen/actions/swift-sdk@306cf89815ab5b567604004a6019536aec1059bc # v1.4.0
+        uses: velocityzen/actions/swift-sdk@2c9692c9cc281d73291483a8af2f604a2e28e5f3 # v1.5.0
         with:
           url: ${{ env.STATIC_SDK_URL }}
           sha256: ${{ env.STATIC_SDK_SHA256 }}
